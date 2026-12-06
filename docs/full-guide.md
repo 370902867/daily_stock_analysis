@@ -787,6 +787,44 @@ python main.py --debug                # 调试模式（详细日志）
 python main.py --workers 5            # 指定并发数
 ```
 
+### 批量行情回填（`--mainboard` + 起止日期）
+
+需要一次性把主板全市场历史行情灌进 `stock_daily`（不做 AI 分析）时，使用 `--mainboard` 自动生成股票池，配合 `--start` / `--end` 指定区间、`--min-mktcap` / `--max-mktcap` 过滤总市值。所有历史回填参数都**必须**与 `--dry-run` 一起使用，否则直接以退出码 2 报错。
+
+| 参数 | 说明 |
+| --- | --- |
+| `--mainboard` | 自动构建 A 股主板股票池：`600/601/603/605/000/001/002/003` 前缀（不含创业板 / 科创板 / 北交所） |
+| `--limit N` | 池内按代码升序只取前 N 只，用于小样试跑 |
+| `--min-mktcap` | 最小**总市值**，支持 `5e9`、`50亿`、`5000万` |
+| `--max-mktcap` | 最大总市值，支持 `+inf`（等于不设上限） |
+| `--start` | 起始日，支持 `YYYYMMDD` / `YYYY-MM-DD` / `today` |
+| `--end` | 结束日，默认 `today`；会收敛到最近已收盘交易日，避免抓到未收盘 bar |
+| `--workers` | 并发线程数（沿用既有 `--workers`） |
+
+股票池来自已有筛选快照（`SNAPSHOT_SOURCE_PRIORITY`，配置了 `TUSHARE_TOKEN` 时优先 Tushare），只按快照中的 `total_mv` 过滤，缺失市值的股票在启用市值过滤时会被排除并记录 warning。
+
+```bash
+# 主板 + 总市值 >= 50 亿 + 2025 上半年，3 只小样
+python main.py --mainboard --limit 3 --min-mktcap 5e9 \
+  --start 20250101 --end 20250630 --dry-run --workers 2
+
+# 全主板、总市值 50 亿 ~ 500 亿，2024 全年
+python main.py --mainboard --min-mktcap 50亿 --max-mktcap 500亿 \
+  --start 20240101 --end 20241231 --dry-run --workers 4
+```
+
+**断点续传**：与日增量不同，历史区间采用「区间完整性校验」——用交易日历算出区间内的交易 session 数，已入库行数达到 `expected - max(5, 5%)` 即视为完成并跳过网络请求。中断后重跑同一条命令即可从缺口继续；停牌股由容差吸收，不会每次重拉。写入走既有 `save_daily_data` UPSERT，重复执行幂等。
+
+**校验写入**：
+
+```bash
+sqlite3 -header data/stock_analysis.db \
+  "SELECT code, COUNT(*) n, MIN(date), MAX(date) FROM stock_daily
+   WHERE date >= '2025-01-01' AND date <= '2025-06-30' GROUP BY code;"
+```
+
+> 说明：`--mainboard` 与 `--stocks` / `--portfolio` 互斥；不消费个股列表的模式（`--market-review`、`--etf-rotation`、`--backtest` 等）会忽略该参数。全市场 3000+ 只股票的历史回填耗时较长，建议用 `--limit` 分批或按市值区间拆分执行。
+
 > **`--doctor` 语义说明**：`python main.py --doctor` 与 `python main.py --doctor --json` 仅运行离线只读脱敏检查（不写入日志或数据库文件）。退出码约定：`0` 表示通过或仅存在警告（例如未配置通知渠道仅作为警告不阻断）；`1` 表示存在配置、LLM、存储可写性或半配置通知渠道错误；`2` 表示参数误用（`--json` 必须配合 `--doctor` 使用）。
 
 ### 指数一次性分析（Phase 1）

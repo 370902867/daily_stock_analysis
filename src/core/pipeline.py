@@ -556,6 +556,7 @@ class StockAnalysisPipeline:
         force_refresh: bool = False,
         current_time: Optional[datetime] = None,
         analysis_target: Optional[AnalysisTarget] = None,
+        history_window: Optional[Tuple[date, date]] = None,
     ) -> Tuple[bool, Optional[str]]:
         """
         获取并保存单只股票数据
@@ -570,6 +571,8 @@ class StockAnalysisPipeline:
             force_refresh: 是否强制刷新（忽略本地缓存）
             current_time: 本轮运行冻结的参考时间，用于统一断点续传目标交易日判断
             analysis_target: 结构化分析目标（指数目标用于推导 market=cn 与日期语义）
+            history_window: 可选的历史区间 ``(start, end)``；提供时按该区间取数并做
+                区间级续传，不提供时保持原有 ``days=30`` 增量语义。
             
         Returns:
             Tuple[是否成功, 错误信息]
@@ -582,6 +585,14 @@ class StockAnalysisPipeline:
             stock_name = self.fetcher_manager.get_stock_name(code, allow_realtime=False)
             if _is_current_stock_cancelled():
                 return False, "股票分析已取消"
+
+            if history_window is not None:
+                return self._fetch_and_save_history_window(
+                    code,
+                    stock_name,
+                    history_window,
+                    force_refresh=force_refresh,
+                )
 
             target_date = self._resolve_resume_target_date(
                 code, current_time=current_time, analysis_target=analysis_target
@@ -629,7 +640,107 @@ class StockAnalysisPipeline:
             error_msg = f"获取/保存数据失败: {str(e)}"
             logger.error(f"{stock_name}({code}) failed to fetch/save data: {e}")
             return False, error_msg
-    
+
+    def _fetch_and_save_history_window(
+        self,
+        code: str,
+        stock_name: str,
+        history_window: Tuple[date, date],
+        *,
+        force_refresh: bool = False,
+    ) -> Tuple[bool, Optional[str]]:
+        """Fetch and persist daily bars for an explicit ``(start, end)`` window.
+
+        Resume semantics differ from the daily incremental path: a code is
+        skipped only when the stored rows already cover the requested trading
+        days within a small tolerance, so an interrupted bulk backfill can be
+        resumed without refetching completed codes.
+        """
+        start_date, end_date = history_window
+        try:
+            if not force_refresh and self._history_window_is_covered(code, start_date, end_date):
+                logger.info(
+                    "%s(%s) %s~%s daily history already stored, skipping fetch (resume)",
+                    stock_name,
+                    code,
+                    start_date,
+                    end_date,
+                )
+                return True, None
+
+            logger.info(
+                "%s(%s) fetching daily history from data sources: %s~%s",
+                stock_name,
+                code,
+                start_date,
+                end_date,
+            )
+            df, source_name = self.fetcher_manager.get_daily_data(
+                code,
+                start_date=start_date.strftime("%Y-%m-%d"),
+                end_date=end_date.strftime("%Y-%m-%d"),
+            )
+            if df is None or df.empty:
+                return False, "获取数据为空"
+
+            df = self._filter_closed_daily_bars(df, end_date)
+            if df is None or df.empty:
+                return False, "获取数据为空"
+
+            if _is_current_stock_cancelled():
+                return False, "股票分析已取消"
+
+            saved_count = self.db.save_daily_data(df, code, source_name)
+            logger.info(
+                "%s(%s) history data saved (source: %s, added %d rows)",
+                stock_name,
+                code,
+                source_name,
+                saved_count,
+            )
+            return True, None
+        except Exception as e:
+            logger.error(f"{stock_name}({code}) failed to fetch/save history data: {e}")
+            return False, f"获取/保存数据失败: {str(e)}"
+
+    def _history_window_is_covered(
+        self,
+        code: str,
+        start_date: date,
+        end_date: date,
+    ) -> bool:
+        """Whether stored rows already cover the requested trading days.
+
+        Expected trading days come from the CN calendar; when the calendar is
+        unavailable the check degrades to "any row exists on ``end_date``".
+        A 5-session tolerance absorbs suspended stocks so repeated runs do not
+        refetch identical windows.
+        """
+        stored = self.db.daily_row_count(code, start_date, end_date)
+        if stored <= 0:
+            return False
+
+        expected = self._expected_trading_days(start_date, end_date)
+        if expected is None:
+            return self.db.has_today_data(code, end_date)
+
+        tolerance = max(5, int(expected * 0.05))
+        return stored >= expected - tolerance
+
+    @staticmethod
+    def _expected_trading_days(start_date: date, end_date: date) -> Optional[int]:
+        """Number of CN trading sessions in the window, or ``None`` if unknown."""
+        try:
+            from src.core.trading_calendar import get_trading_dates
+
+            sessions = get_trading_dates("cn", start_date, end_date)
+        except Exception as exc:  # pragma: no cover - calendar is best-effort
+            logger.debug("Trading calendar unavailable for history window: %s", exc)
+            return None
+        if sessions is None:
+            return None
+        return len(sessions)
+
     def analyze_stock(
         self,
         code: str,
@@ -3896,6 +4007,7 @@ class StockAnalysisPipeline:
         current_time: Optional[datetime] = None,
         force_refresh: bool = False,
         analysis_target: Optional[AnalysisTarget] = None,
+        history_window: Optional[Tuple[date, date]] = None,
     ) -> Optional[AnalysisResult]:
         """
         处理单只股票的完整流程
@@ -3917,6 +4029,7 @@ class StockAnalysisPipeline:
             current_time: 本轮运行冻结的参考时间，用于统一断点续传目标交易日判断
             force_refresh: 是否忽略可复用的本地行情缓存并重新获取
             analysis_target: 结构化分析目标（指数目标用于推导 market=cn 与能力矩阵）
+            history_window: 可选历史区间 ``(start, end)``；仅批量回填使用
 
         Returns:
             AnalysisResult 或 None
@@ -3946,6 +4059,7 @@ class StockAnalysisPipeline:
                 force_refresh=force_refresh,
                 current_time=current_time,
                 analysis_target=analysis_target,
+                history_window=history_window,
             )
             if _is_current_stock_cancelled():
                 logger.warning("[%s] Cancelled due to timeout, skipping remaining analysis", code)
@@ -4009,7 +4123,16 @@ class StockAnalysisPipeline:
             reset_run_diagnostic_context(diag_token)
             reset_frozen_target_date(token)
     
-    def _prefetch_batch_data(self, stock_codes: List[str], dry_run: bool) -> None:
+    def _prefetch_batch_data(
+        self,
+        stock_codes: List[str],
+        dry_run: bool,
+        history_window: Optional[Tuple[date, date]] = None,
+    ) -> None:
+        # Bulk history backfill uses an explicit window; TickFlow's batch
+        # prefetch is hardcoded to days=30 and would pollute that window.
+        if history_window is not None:
+            return
         # Small lists are cheaper to fetch individually.
         if len(stock_codes) >= 5:
             daily_prefetch_count = self.fetcher_manager.prefetch_daily_klines(stock_codes, days=30)
@@ -4038,6 +4161,7 @@ class StockAnalysisPipeline:
         merge_notification: bool = False,
         current_time: Optional[datetime] = None,
         analysis_targets: Optional[List[AnalysisTarget]] = None,
+        history_window: Optional[Tuple[date, date]] = None,
     ) -> List[AnalysisResult]:
         """
         运行完整的分析流程
@@ -4055,6 +4179,7 @@ class StockAnalysisPipeline:
             merge_notification: 是否合并推送（跳过本次推送，由 main 层合并个股+大盘后统一发送，Issue #190）
             current_time: 本轮运行冻结的参考时间；为空时在 run 内生成
             analysis_targets: 与 stock_codes 对齐的结构化分析目标列表（可选，指数目标用于推导 market=cn 与能力矩阵）
+            history_window: 可选历史区间 ``(start, end)``；仅批量回填使用，默认 ``None``
 
         Returns:
             分析结果列表
@@ -4147,12 +4272,14 @@ class StockAnalysisPipeline:
             if len(stock_codes) >= 5 or not dry_run:
                 if isinstance(executor, _DaemonThreadStockExecutor):
                     prefetch = executor.submit_prefetch(
-                        lambda _: self._prefetch_batch_data(stock_codes, dry_run)
+                        lambda _: self._prefetch_batch_data(
+                            stock_codes, dry_run, history_window
+                        )
                     )
                     if prefetch is not None:
                         prefetch.result()
                 else:
-                    self._prefetch_batch_data(stock_codes, dry_run)
+                    self._prefetch_batch_data(stock_codes, dry_run, history_window)
 
             future_to_code = {}
             for idx, code in enumerate(stock_codes):
@@ -4170,6 +4297,8 @@ class StockAnalysisPipeline:
                 }
                 if target is not None:
                     submit_kwargs["analysis_target"] = target
+                if history_window is not None:
+                    submit_kwargs["history_window"] = history_window
                 future = executor.submit(
                     self.process_single_stock,
                     code,
@@ -4223,23 +4352,32 @@ class StockAnalysisPipeline:
         
         # dry-run 模式下，数据获取成功即视为成功
         if dry_run:
-            # 检查哪些股票的最新可复用交易日数据已存在
             success_count = 0
-            for idx, code in enumerate(stock_codes):
-                target = (
-                    analysis_targets[idx]
-                    if analysis_targets is not None and idx < len(analysis_targets)
-                    else None
-                )
-                if self.db.has_today_data(
-                    code,
-                    self._resolve_resume_target_date(
+            if history_window is not None:
+                # History windows never carry today's bar, so the daily
+                # ``has_today_data`` check below would report every code as
+                # failed. Count stored rows inside the requested window instead.
+                window_start, window_end = history_window
+                for code in stock_codes:
+                    if self.db.daily_row_count(code, window_start, window_end) > 0:
+                        success_count += 1
+            else:
+                # 检查哪些股票的最新可复用交易日数据已存在
+                for idx, code in enumerate(stock_codes):
+                    target = (
+                        analysis_targets[idx]
+                        if analysis_targets is not None and idx < len(analysis_targets)
+                        else None
+                    )
+                    if self.db.has_today_data(
                         code,
-                        current_time=resume_reference_time,
-                        analysis_target=target,
-                    ),
-                ):
-                    success_count += 1
+                        self._resolve_resume_target_date(
+                            code,
+                            current_time=resume_reference_time,
+                            analysis_target=target,
+                        ),
+                    ):
+                        success_count += 1
             fail_count = len(stock_codes) - success_count
         else:
             success_count = len(results)

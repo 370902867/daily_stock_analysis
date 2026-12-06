@@ -1707,6 +1707,9 @@ class Config:
     # Akshare 请求间隔范围（秒）
     akshare_sleep_min: float = 2.0
     akshare_sleep_max: float = 5.0
+    # Akshare 普通 A 股历史 K 线内部渠道顺序（逗号分隔）
+    # 可选：em(东方财富) / sina(新浪) / tx(腾讯)
+    akshare_history_source_order: str = "em,sina,tx"
     
     # Tushare 每分钟最大请求数（免费配额）
     tushare_rate_limit_per_minute: int = 80
@@ -2746,6 +2749,17 @@ class Config:
             enable_chip_distribution=os.getenv('ENABLE_CHIP_DISTRIBUTION', 'true').lower() == 'true',
             # 东财接口补丁开关
             enable_eastmoney_patch=os.getenv('ENABLE_EASTMONEY_PATCH', 'false').lower() == 'true',
+            # Akshare 请求间隔（秒）；批量回填时可调低以避免每只都空等
+            akshare_sleep_min=parse_env_float(
+                os.getenv('AKSHARE_SLEEP_MIN'), 2.0, field_name='AKSHARE_SLEEP_MIN', minimum=0.0
+            ),
+            akshare_sleep_max=parse_env_float(
+                os.getenv('AKSHARE_SLEEP_MAX'), 5.0, field_name='AKSHARE_SLEEP_MAX', minimum=0.0
+            ),
+            # Akshare 普通 A 股历史 K 线内部渠道顺序，例如 tx,sina,em
+            akshare_history_source_order=os.getenv(
+                'AKSHARE_HISTORY_SOURCE_ORDER', 'em,sina,tx'
+            ),
             # 实时行情数据源优先级：
             # - tencent: 腾讯财经，有量比/换手率/PE/PB等，单股查询稳定（推荐）
             # - akshare_sina: 新浪财经，基本行情稳定，但无量比

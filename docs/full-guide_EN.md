@@ -729,6 +729,44 @@ python main.py --debug                # Debug mode (verbose logging)
 python main.py --workers 5            # Specify concurrency
 ```
 
+### Bulk history backfill (`--mainboard` + date range)
+
+To load full-market mainboard history into `stock_daily` without AI analysis, use `--mainboard` to build the universe automatically and combine it with `--start` / `--end` for the range and `--min-mktcap` / `--max-mktcap` for the total-market-cap filter. All history flags **must** be used with `--dry-run`, otherwise the CLI exits with code 2.
+
+| Flag | Description |
+| --- | --- |
+| `--mainboard` | Build the A-share mainboard universe: `600/601/603/605/000/001/002/003` prefixes (excludes GEM / STAR / BSE) |
+| `--limit N` | Keep only the first N codes sorted ascending, for sample runs |
+| `--min-mktcap` | Minimum **total market cap**, accepts `5e9`, `50亿`, `5000万` |
+| `--max-mktcap` | Maximum total market cap, accepts `+inf` (no upper bound) |
+| `--start` | Start date, accepts `YYYYMMDD` / `YYYY-MM-DD` / `today` |
+| `--end` | End date, defaults to `today`; clamped to the latest closed session so no unclosed bar is stored |
+| `--workers` | Concurrency (reuses the existing `--workers` flag) |
+
+The universe comes from the existing screening snapshot (`SNAPSHOT_SOURCE_PRIORITY`, Tushare first when `TUSHARE_TOKEN` is set) and filters on snapshot `total_mv`; stocks with unknown cap are excluded with a warning when a cap filter is active.
+
+```bash
+# Mainboard + total cap >= 5B + H1 2025, three-code sample
+python main.py --mainboard --limit 3 --min-mktcap 5e9 \
+  --start 20250101 --end 20250630 --dry-run --workers 2
+
+# Full mainboard, total cap 5B ~ 50B, full year 2024
+python main.py --mainboard --min-mktcap 50亿 --max-mktcap 500亿 \
+  --start 20240101 --end 20241231 --dry-run --workers 4
+```
+
+**Resume**: unlike the daily incremental path, history ranges use range-completeness validation — the expected session count comes from the trading calendar, and a code is skipped once stored rows reach `expected - max(5, 5%)`. Re-running the same command resumes from the gaps; the tolerance absorbs suspended stocks. Writes go through the existing `save_daily_data` UPSERT, so repeated runs are idempotent.
+
+**Verify writes**:
+
+```bash
+sqlite3 -header data/stock_analysis.db \
+  "SELECT code, COUNT(*) n, MIN(date), MAX(date) FROM stock_daily
+   WHERE date >= '2025-01-01' AND date <= '2025-06-30' GROUP BY code;"
+```
+
+> Note: `--mainboard` is mutually exclusive with `--stocks` / `--portfolio`; modes that do not consume a stock list (`--market-review`, `--etf-rotation`, `--backtest`, etc.) ignore it. A full-market backfill of 3000+ codes takes a while — split it with `--limit` or market-cap bands.
+
 > **`--doctor` semantics**: Both `python main.py --doctor` and `python main.py --doctor --json` run read-only offline diagnostics with secrets redacted (without creating log or database files). Exit codes: `0` when healthy or warnings only (e.g., having no notification channels configured is a warning, not a blocking error); `1` on blocking configuration, LLM, storage, or half-configured notification errors; `2` on flag misuse (`--json` requires `--doctor`).
 
 ### One-shot index analysis (Phase 1)

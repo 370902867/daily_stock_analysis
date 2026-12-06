@@ -3644,6 +3644,32 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             ).scalars().first()
             return result
     
+    def daily_row_count(
+        self,
+        code: str,
+        start_date: date,
+        end_date: date,
+    ) -> int:
+        """Count stored daily bars for one code inside a closed date range.
+
+        Used by bulk history backfill to decide whether a code already covers
+        the requested window. Returns ``0`` when nothing is stored.
+        """
+        with self.get_session() as session:
+            return int(
+                session.execute(
+                    select(func.count())
+                    .select_from(StockDaily)
+                    .where(
+                        and_(
+                            StockDaily.code == code,
+                            StockDaily.date >= start_date,
+                            StockDaily.date <= end_date,
+                        )
+                    )
+                ).scalar_one()
+            )
+
     def get_data_range(
         self, 
         code: str, 

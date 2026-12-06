@@ -2035,13 +2035,19 @@ class NotificationService(
             signal_text, emoji, _ = self._get_signal_level(r)
             name = self._get_display_name(r, report_language)
             dash = self._as_dict(getattr(r, 'dashboard', None))
-            core = self._as_dict(dash.get('core_conclusion'))
-            one = str(core.get('one_sentence') or r.analysis_summary or '')[:60]
-            lines.append(
-                f"**{name}({r.code})** {emoji} "
-                f"{signal_text} | "
-                f"{labels['score_label']} {r.sentiment_score} | {one}"
-            )
+            battle = self._as_dict(dash.get('battle_plan'))
+            sniper = self._as_dict(battle.get('sniper_points'))
+            entry = self._clean_sniper_value(sniper.get('ideal_buy'))
+            target = self._clean_sniper_value(sniper.get('take_profit'))
+            parts = [
+                f"**{name}({r.code})** {emoji} {signal_text}",
+                f"{labels['score_label']} {r.sentiment_score}",
+            ]
+            if entry and entry != 'N/A':
+                parts.append(f"🎯{labels['ideal_buy_label']} {entry[:15]}")
+            if target and target != 'N/A':
+                parts.append(f"🎊{labels['take_profit_label']} {target[:15]}")
+            lines.append(" | ".join(parts))
             news_disclosure = self._empty_news_disclosure(r, report_language)
             if news_disclosure:
                 lines.append(news_disclosure)

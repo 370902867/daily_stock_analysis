@@ -183,15 +183,35 @@ python main.py
 Common commands:
 
 ```bash
-python main.py --debug --no-notify   # verbose debug logs (runs full analysis and market review; suppresses notifications only)
-python main.py --dry-run --no-market-review --no-notify   # stock-pipeline dry-run without market review or push
-python main.py --stocks 600519,hk00700,AAPL,2330.TW --no-market-review  # specific tickers only (skip default market review)
-python main.py --market-review
-python main.py --schedule
-python main.py --serve-only
+# === Daily analysis ===
+python main.py                      # run one analysis pass using .env
+python main.py --stocks 600519,AAPL # override STOCK_LIST for this run
+python main.py --dry-run            # fetch data only (no LLM), for validating data sources
+python main.py --debug              # verbose debug logs
+python main.py --market-review      # market review only
+python main.py --schedule           # long-running local scheduler
+python main.py --webui              # start Web workbench (http://127.0.0.1:8000)
+python main.py --webui-only         # start Web only, no automatic analysis
+python main.py --doctor             # environment / config self-check
+
+# === Bulk history backfill (requires --dry-run, resumes incrementally) ===
+python main.py --mainboard --dry-run --min-mktcap 5e9 --start 20250101 --end today --workers 8  # full main-board backfill, covered ranges are skipped
+python main.py --mainboard --dry-run --limit 5 --min-mktcap 5e9 --start 20250101 --end today    # small trial run on 5 symbols first
+
+# === Service entrypoints ===
+python main.py --serve              # start FastAPI and run one analysis
+python main.py --serve-only         # start FastAPI only, no automatic analysis
+
+# === Portfolio, notifications and others ===
+python main.py --portfolio futu     # use Futu real positions as the universe (overrides --stocks/STOCK_LIST)
+python main.py --portfolio ibkr     # use IBKR Flex real positions
+python main.py --no-notify          # skip push notifications
+python main.py --check-notify       # validate notification config only
+python main.py --backtest           # backtest historical analysis results
+python main.py --etf-rotation       # ETF rotation signals + rule backtest
 ```
 
-> Docker deployment, scheduling, and cloud-server WebUI access are documented in the [Full Guide](./full-guide_EN.md).
+> Run `python main.py --help` for all flags; Docker deployment, scheduling, and cloud-server WebUI access are documented in the [Full Guide](./full-guide_EN.md).
 
 ### Install as an agent plugin
 

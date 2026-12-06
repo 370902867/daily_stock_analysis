@@ -384,8 +384,8 @@ def _reload_env_file_values_preserving_overrides() -> None:
     _RUNTIME_ENV_FILE_KEYS = managed_keys
 
 
-def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    """解析命令行参数"""
+def _build_argument_parser() -> argparse.ArgumentParser:
+    """Build the CLI parser (separated so validation errors can reuse usage text)."""
     parser = argparse.ArgumentParser(
         description='A股自选股智能分析系统',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -396,6 +396,7 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
   python main.py --dry-run          # 仅获取数据，不进行 AI 分析
   python main.py --stocks 600519,000001  # 指定分析特定股票
   python main.py --stocks sh000016,000300.CSI,930955.CSI  # 指定分析已登记指数（sh/sz 前缀或 .CSI alias）
+  python main.py --mainboard --limit 5 --min-mktcap 5e9 --start 20250101 --end today --dry-run  # 主板批量回填
   python main.py --portfolio futu   # 使用 Futu 真实正股持仓（覆盖 --stocks）
   python main.py --portfolio ibkr   # 使用 IBKR Flex 查询中的真实正股持仓（覆盖 --stocks）
   python main.py --no-notify        # 不发送推送通知
@@ -423,6 +424,47 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
         '--stocks',
         type=str,
         help='指定要分析的股票代码，逗号分隔（覆盖配置文件）；支持已登记指数：sh/sz 前缀（如 sh000016）或 .CSI alias（如 000300.CSI、930955.CSI）'
+    )
+
+    parser.add_argument(
+        '--mainboard',
+        action='store_true',
+        help='自动构建 A 股主板股票池（600/601/603/605/000/001/002/003 前缀），仅支持配合 --dry-run 使用'
+    )
+
+    parser.add_argument(
+        '--limit',
+        type=int,
+        default=None,
+        help='配合 --mainboard：按代码升序只取前 N 只，用于小样试跑'
+    )
+
+    parser.add_argument(
+        '--min-mktcap',
+        type=str,
+        default=None,
+        help='配合 --mainboard：最小总市值（元），支持 5e9 / 50亿 / 5000万'
+    )
+
+    parser.add_argument(
+        '--max-mktcap',
+        type=str,
+        default=None,
+        help='配合 --mainboard：最大总市值（元），支持 5e9 / 500亿 / +inf'
+    )
+
+    parser.add_argument(
+        '--start',
+        type=str,
+        default=None,
+        help='历史回填起始日（YYYYMMDD / YYYY-MM-DD / today），仅支持配合 --dry-run 使用'
+    )
+
+    parser.add_argument(
+        '--end',
+        type=str,
+        default=None,
+        help='历史回填结束日（YYYYMMDD / YYYY-MM-DD / today），默认 today，仅支持配合 --dry-run 使用'
     )
 
     parser.add_argument(
@@ -577,13 +619,22 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help='运行 ETF 轮动：输出最新调仓信号与规则回测报告（不调用 LLM，配置见 ETF_ROTATION_*）'
     )
 
-    return parser.parse_args(argv)
+    return parser
+
+
+def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    """解析命令行参数"""
+    return _build_argument_parser().parse_args(argv)
 
 
 def _startup_config_warnings(config: Config, args: argparse.Namespace) -> List[str]:
     """Return startup config messages, minus those this invocation already resolves."""
     resolved_issues = set()
-    if getattr(args, "stocks", None) or getattr(args, "portfolio", None):
+    if (
+        getattr(args, "stocks", None)
+        or getattr(args, "portfolio", None)
+        or getattr(args, "mainboard", False)
+    ):
         resolved_issues.add(
             ("STOCK_LIST", "未配置 STOCK_LIST。请设置至少一个股票代码，例如：600519,hk00700,AAPL。")
         )
@@ -615,7 +666,13 @@ def _compute_trading_day_filter(
         - should_skip_all: skip entire run when no stocks and no market review to run
     """
     force_run = getattr(args, 'force_run', False)
-    if force_run or not getattr(config, 'trading_day_check_enabled', True):
+    # An explicit bulk-backfill window (--start) targets historical bars, so a
+    # closed market today must not block it.
+    if (
+        force_run
+        or getattr(args, 'start', None)
+        or not getattr(config, 'trading_day_check_enabled', True)
+    ):
         return (stock_codes, None, False)
 
     from src.core.trading_calendar import (
@@ -1071,6 +1128,7 @@ def run_full_analysis(
     raise_errors: bool = False,
     analysis_targets: Optional[List[AnalysisTarget]] = None,
     refresh_watchlist: bool = True,
+    history_window: Optional[Tuple[date, date]] = None,
 ) -> bool:
     """
     执行完整的分析流程（个股 + 大盘复盘）
@@ -1080,6 +1138,7 @@ def run_full_analysis(
     ``analysis_targets`` 与 ``stock_codes`` 对齐，携带结构化分析目标
     （指数目标用于推导 market=cn 与能力矩阵）。
     ``refresh_watchlist=False`` 仅用于已原子认领的定时快照，避免认领后再次热更新。
+    ``history_window`` 为可选的 ``(start, end)`` 历史回填区间，仅 CLI 批量回填使用。
     """
     # Capture the entry-level stock list for the run-marker scope: the local
     # ``stock_codes`` variable is later replaced by the trading-day filter and
@@ -1203,7 +1262,8 @@ def run_full_analysis(
             else (getattr(config, 'market_review_region', 'cn') or 'cn')
         )
         should_run_market_review = (
-            config.market_review_enabled
+            history_window is None
+            and config.market_review_enabled
             and not args.no_market_review
             and (market_review_region or '') != ''
         )
@@ -1276,6 +1336,9 @@ def run_full_analysis(
                 logger.info("No %s positions left to analyze after trading-day filter, skipping stock analysis.", broker_name)
             results = []
         else:
+            run_kwargs: Dict[str, Any] = {}
+            if history_window is not None:
+                run_kwargs["history_window"] = history_window
             results = pipeline.run(
                 stock_codes=stock_codes,
                 dry_run=args.dry_run,
@@ -1283,6 +1346,7 @@ def run_full_analysis(
                 merge_notification=merge_notification,
                 current_time=analysis_reference_time,
                 analysis_targets=analysis_targets,
+                **run_kwargs,
             )
 
         if should_use_daily_market_context and not market_context_summary:
@@ -1588,6 +1652,7 @@ def _run_analysis_with_runtime_scheduler_lock(
     args: argparse.Namespace,
     stock_codes: Optional[List[str]] = None,
     analysis_targets: Optional[List[AnalysisTarget]] = None,
+    history_window: Optional[Tuple[date, date]] = None,
 ) -> bool:
     from src.services.runtime_scheduler import run_with_global_analysis_lock
 
@@ -1598,15 +1663,14 @@ def _run_analysis_with_runtime_scheduler_lock(
         locked_args: argparse.Namespace,
         locked_stock_codes: Optional[List[str]] = None,
     ) -> bool:
-        if analysis_targets is None:
-            result = run_full_analysis(locked_config, locked_args, locked_stock_codes)
-        else:
-            result = run_full_analysis(
-                locked_config,
-                locked_args,
-                locked_stock_codes,
-                analysis_targets=analysis_targets,
-            )
+        call_kwargs: Dict[str, Any] = {}
+        if analysis_targets is not None:
+            call_kwargs["analysis_targets"] = analysis_targets
+        if history_window is not None:
+            call_kwargs["history_window"] = history_window
+        result = run_full_analysis(
+            locked_config, locked_args, locked_stock_codes, **call_kwargs
+        )
         task_result["ok"] = bool(result)
         return task_result["ok"]
 
@@ -1889,6 +1953,128 @@ def _build_schedule_times_provider(default_schedule_time: str):
     return _provider
 
 
+def _parse_history_date(value: str, *, field_name: str) -> date:
+    """Parse a CLI history date (``YYYYMMDD`` / ``YYYY-MM-DD`` / ``today``)."""
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError(f"{field_name} 不能为空")
+    if text.lower() == "today":
+        return date.today()
+    normalized = text.replace("/", "-")
+    if len(normalized) == 8 and normalized.isdigit():
+        normalized = f"{normalized[:4]}-{normalized[4:6]}-{normalized[6:]}"
+    try:
+        return datetime.strptime(normalized, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise ValueError(
+            f"{field_name}={value!r} 不是有效日期，支持 YYYYMMDD / YYYY-MM-DD / today"
+        ) from exc
+
+
+def _resolve_history_window(
+    args: argparse.Namespace,
+    parser: Optional[argparse.ArgumentParser] = None,
+) -> Optional[Tuple[date, date]]:
+    """Validate bulk-backfill flags and return the ``(start, end)`` window.
+
+    Calls ``parser.error`` (exit code 2) on any invalid or conflicting
+    combination so a misconfiguration never silently degrades into a normal
+    watchlist run.
+    """
+    if parser is None:
+        parser = _build_argument_parser()
+    start_raw = getattr(args, "start", None)
+    end_raw = getattr(args, "end", None)
+    mainboard = bool(getattr(args, "mainboard", False))
+    limit = getattr(args, "limit", None)
+    min_cap = getattr(args, "min_mktcap", None)
+    max_cap = getattr(args, "max_mktcap", None)
+
+    if (limit is not None or min_cap is not None or max_cap is not None) and not mainboard:
+        parser.error("--limit / --min-mktcap / --max-mktcap 只能与 --mainboard 一起使用")
+
+    if mainboard and getattr(args, "stocks", None):
+        parser.error("--mainboard 不能与 --stocks 同时使用")
+
+    if mainboard and getattr(args, "portfolio", None):
+        parser.error("--mainboard 不能与 --portfolio 同时使用")
+
+    if mainboard and not getattr(args, "dry_run", False):
+        parser.error("--mainboard 只能与 --dry-run 一起使用（批量回填不做 AI 分析）")
+
+    if (start_raw or end_raw) and not getattr(args, "dry_run", False):
+        parser.error("--start / --end 只能与 --dry-run 一起使用（历史区间不参与 AI 分析）")
+
+    if not start_raw and not end_raw:
+        return None
+
+    try:
+        start_date = _parse_history_date(start_raw, field_name="--start") if start_raw else None
+        end_date = _parse_history_date(end_raw, field_name="--end") if end_raw else date.today()
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if start_date is None:
+        parser.error("--end 需要同时提供 --start")
+    if start_date > end_date:
+        parser.error(f"--start({start_date}) 不能晚于 --end({end_date})")
+
+    # A backfill window must never include a bar that has not closed yet, so
+    # clamp the (possibly "today") end date to the latest closed CN session.
+    effective_end = _latest_closed_cn_session()
+    if effective_end is not None and end_date > effective_end:
+        logger.info(
+            "History window end %s clamped to latest closed session %s",
+            end_date,
+            effective_end,
+        )
+        end_date = effective_end
+        if start_date > end_date:
+            parser.error(f"--start({start_date}) 晚于最近已收盘交易日({end_date})")
+
+    return (start_date, end_date)
+
+
+def _latest_closed_cn_session() -> Optional[date]:
+    """Latest closed CN trading session, or ``None`` when the calendar is unavailable."""
+    try:
+        from src.core.trading_calendar import get_effective_trading_date
+
+        return get_effective_trading_date("cn")
+    except Exception as exc:  # pragma: no cover - calendar is best-effort
+        logger.warning("Trading calendar unavailable, using raw --end value: %s", exc)
+        return None
+
+
+def _resolve_mainboard_stock_codes(
+    args: argparse.Namespace,
+    parser: Optional[argparse.ArgumentParser] = None,
+) -> List[str]:
+    """Build the mainboard universe from the market snapshot + market-cap bounds."""
+    if parser is None:
+        parser = _build_argument_parser()
+    from src.services.mainboard_universe import build_mainboard_codes, parse_market_cap
+
+    try:
+        min_cap = parse_market_cap(getattr(args, "min_mktcap", None))
+        max_cap = parse_market_cap(getattr(args, "max_mktcap", None))
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if min_cap is not None and max_cap is not None and min_cap > max_cap:
+        parser.error(f"--min-mktcap({min_cap}) 不能大于 --max-mktcap({max_cap})")
+
+    try:
+        return build_mainboard_codes(
+            min_mktcap=min_cap,
+            max_mktcap=max_cap,
+            limit=getattr(args, "limit", None),
+        )
+    except Exception as exc:
+        parser.error(f"主板股票池构建失败: {exc}")
+        raise  # unreachable; parser.error raises SystemExit
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """
     主入口函数
@@ -1903,6 +2089,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     doctor_mode = bool(getattr(args, "doctor", False))
     doctor_json_mode = bool(doctor_mode and getattr(args, "json", False))
+    history_window: Optional[Tuple[date, date]] = None
+    if not doctor_mode:
+        # Validate bulk-backfill flags before loading config so a
+        # misconfiguration fails fast with exit code 2.
+        history_window = _resolve_history_window(args)
     if doctor_mode:
         ignored_flags = [
             flag for attr, flag in (
@@ -2048,6 +2239,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         stock_codes, analysis_targets = resolved
         logger.info(f"Using CLI-specified stock list: {stock_codes}")
+    elif getattr(args, "mainboard", False) and not _skip_stock_entry:
+        # Bulk backfill: build the mainboard universe from the market snapshot
+        # (prefix filter + market-cap bounds), then reuse the regular dry-run
+        # fetch path with an explicit history window per code.
+        stock_codes = _resolve_mainboard_stock_codes(args)
+        analysis_targets = None
+        logger.info(
+            "Mainboard universe resolved: %d codes (window %s ~ %s)",
+            len(stock_codes),
+            history_window[0] if history_window else "-",
+            history_window[1] if history_window else "-",
+        )
     elif (
         os.getenv("GITHUB_ACTIONS") == "true"
         and not _skip_stock_entry
@@ -2386,8 +2589,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         # 模式3: 正常单次运行
         if config.run_immediately:
             try:
+                runner_kwargs: Dict[str, Any] = {}
+                if history_window is not None:
+                    runner_kwargs["history_window"] = history_window
                 analysis_ok = _run_analysis_with_runtime_scheduler_lock(
-                    config, args, stock_codes, analysis_targets
+                    config, args, stock_codes, analysis_targets, **runner_kwargs
                 )
             except BrokerPortfolioError as exc:
                 if not start_serve:

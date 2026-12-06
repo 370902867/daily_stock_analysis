@@ -183,15 +183,35 @@ python main.py
 常用命令：
 
 ```bash
-python main.py --debug
-python main.py --dry-run
-python main.py --stocks 600519,hk00700,AAPL,2330.TW
-python main.py --market-review
-python main.py --schedule
-python main.py --serve-only
+# === 日常分析 ===
+python main.py                      # 按 .env 跑一次分析
+python main.py --stocks 600519,AAPL # 临时指定股票，覆盖 STOCK_LIST
+python main.py --dry-run            # 只取数据不调 AI，用来验证数据源
+python main.py --debug              # 调试日志
+python main.py --market-review      # 只做大盘复盘
+python main.py --schedule           # 本地常驻定时任务
+python main.py --webui              # 起 Web 工作台（http://127.0.0.1:8000）
+python main.py --webui-only         # 只起 Web，不自动分析
+python main.py --doctor             # 环境/配置自检
+
+# === 批量行情回填（仅配合 --dry-run，自动增量续传）===
+python main.py --mainboard --dry-run --min-mktcap 5e9 --start 20250101 --end today --workers 8  # 主板全量回填，已覆盖的区间自动跳过
+python main.py --mainboard --dry-run --limit 5 --min-mktcap 5e9 --start 20250101 --end today    # 小样试跑 5 只，先验证链路
+
+# === 服务入口 ===
+python main.py --serve              # 起 FastAPI 并执行一次分析
+python main.py --serve-only         # 只起 FastAPI，不自动分析
+
+# === 持仓、通知与其他 ===
+python main.py --portfolio futu     # 用 Futu 真实持仓作为股票池（覆盖 --stocks/STOCK_LIST）
+python main.py --portfolio ibkr     # 用 IBKR Flex 查询的真实持仓
+python main.py --no-notify          # 不发送推送通知
+python main.py --check-notify       # 只检查通知配置，不发送通知
+python main.py --backtest           # 回测历史分析结果
+python main.py --etf-rotation       # ETF 轮动信号 + 规则回测
 ```
 
-> Docker 部署、定时任务、云服务器访问请参考 [完整指南](docs/full-guide.md)；桌面客户端打包请参考 [桌面端打包说明](docs/desktop-package.md)。
+> 全部参数与取值说明执行 `python main.py --help`；Docker 部署、定时任务、云服务器访问请参考 [完整指南](docs/full-guide.md)；桌面客户端打包请参考 [桌面端打包说明](docs/desktop-package.md)。
 
 ### 作为 Agent 插件安装
 

@@ -68,6 +68,23 @@ _AKSHARE_MARKET_STATS_CALL_TIMEOUT = 30.0
 _AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE = 1.0
 _AKSHARE_TIMEOUT_PROCESS_START_METHOD = "spawn"
 
+# 普通 A 股历史 K 线内部渠道，可通过 AKSHARE_HISTORY_SOURCE_ORDER 调整顺序。
+_HISTORY_SOURCE_LABELS = {"em": "东方财富", "sina": "新浪财经", "tx": "腾讯财经"}
+_DEFAULT_HISTORY_SOURCE_ORDER = ("em", "sina", "tx")
+
+
+def _parse_history_source_order(value: Optional[str]) -> tuple[str, ...]:
+    """Parse ``AKSHARE_HISTORY_SOURCE_ORDER`` into a validated source tuple.
+
+    Unknown or duplicate entries are dropped; an empty/invalid value falls back
+    to the historical ``em,sina,tx`` order so behaviour is unchanged by default.
+    """
+    tokens = [t.strip().lower() for t in str(value or "").split(",") if t.strip()]
+    ordered = [t for t in tokens if t in _HISTORY_SOURCE_LABELS]
+    seen: set[str] = set()
+    deduped = [t for t in ordered if not (t in seen or seen.add(t))]
+    return tuple(deduped) or _DEFAULT_HISTORY_SOURCE_ORDER
+
 
 # User-Agent 池，用于随机轮换
 USER_AGENTS = [
@@ -426,13 +443,21 @@ class AkshareFetcher(BaseFetcher):
             sleep_min: 最小休眠时间（秒）
             sleep_max: 最大休眠时间（秒）
         """
-        self.sleep_min = sleep_min
-        self.sleep_max = sleep_max
+        config = get_config()
+        # Config 中的流控设置优先于构造函数默认值，便于批量回填时统一调低。
+        self.sleep_min = max(0.0, float(getattr(config, "akshare_sleep_min", sleep_min) or 0.0))
+        self.sleep_max = max(
+            self.sleep_min,
+            float(getattr(config, "akshare_sleep_max", sleep_max) or 0.0),
+        )
+        self._history_source_order = _parse_history_source_order(
+            getattr(config, "akshare_history_source_order", "em,sina,tx")
+        )
         self._last_request_time: Optional[float] = None
         self._history_call_timeout = _AKSHARE_HISTORY_CALL_TIMEOUT
         self._market_stats_call_timeout = _AKSHARE_MARKET_STATS_CALL_TIMEOUT
         # 东财补丁开启才执行打补丁操作
-        if get_config().enable_eastmoney_patch:
+        if config.enable_eastmoney_patch:
             eastmoney_patch()
     
     def _set_random_user_agent(self) -> None:
@@ -597,16 +622,20 @@ class AkshareFetcher(BaseFetcher):
         """
         获取普通 A 股历史数据
 
-        策略：
-        1. 优先尝试东方财富接口 (ak.stock_zh_a_hist)
-        2. 失败后尝试新浪财经接口 (ak.stock_zh_a_daily)
-        3. 最后尝试腾讯财经接口 (ak.stock_zh_a_hist_tx)
+        渠道顺序由 ``AKSHARE_HISTORY_SOURCE_ORDER`` 决定（默认 em,sina,tx）：
+        1. em - 东方财富接口 (ak.stock_zh_a_hist)
+        2. sina - 新浪财经接口 (ak.stock_zh_a_daily)
+        3. tx - 腾讯财经接口 (ak.stock_zh_a_hist_tx)
         """
-        # 尝试列表
+        method_map = {
+            "em": self._fetch_stock_data_em,
+            "sina": self._fetch_stock_data_sina,
+            "tx": self._fetch_stock_data_tx,
+        }
         methods = [
-            (self._fetch_stock_data_em, "东方财富"),
-            (self._fetch_stock_data_sina, "新浪财经"),
-            (self._fetch_stock_data_tx, "腾讯财经"),
+            (method_map[key], _HISTORY_SOURCE_LABELS[key])
+            for key in self._history_source_order
+            if key in method_map
         ]
 
         last_error = None
